@@ -71,11 +71,13 @@ npm run dev:web
 
 ## CLI Commands
 
-- `a2amesh serve --config <path> --port <port>`: Starts the HTTP + SSE federation server (`/.well-known/agent.json`, `/a2a`, `/webhooks/n8n/:taskId`, `/health`, `/metrics`).
+- `a2amesh serve --config <path> --port <port>`: Starts the HTTP + SSE federation server (`/.well-known/agent.json`, `/a2a`, `/webhooks/n8n/:taskId`, `/health`, `/metrics`, `/traces`).
 - `a2amesh check <url> [--strict] [--allow-private] [--hitl-probe] [--json]`: Audits any A2A endpoint against the conformance checks defined in [docs/conformance-spec.md](docs/conformance-spec.md).
+- `a2amesh init [--mcp-cmd "..."] [--n8n-url <url>] [--out a2amesh.config.json]`: Generates a federation bridge configuration file.
 - `a2amesh keygen [--alg ed25519|hmac]`: Generates signing keys for `AgentCard` JWS verification.
 - `a2amesh sign <agent.json> --secret <key>` / `a2amesh verify <agent.json>`: Signs and verifies `AgentCard` payloads.
 - `a2amesh route "<query>" --config <path>`: Prints `RouteScore` rankings across all configured MCP, `n8n`, and A2A skills.
+- `a2amesh token --sub <caller> --scopes <s1,s2> --secret <hex>`: Issues a signed capability token for testing scope enforcement.
 
 ## Live `curl` Testing
 

@@ -7,10 +7,18 @@ interface GlobalWithHub {
   [globalKey]?: FederationHub;
 }
 
+export function getWebSigningConfig(): {
+  secret: string;
+  privateKeyPem?: string;
+} {
+  return {
+    secret: process.env.A2AMESH_SIGNING_SECRET ?? "a2amesh-vercel-demo-signing-secret-2026",
+    privateKeyPem: process.env.A2AMESH_ED25519_PRIVATE_KEY,
+  };
+}
+
 function buildConfig(baseUrl = "https://a2amesh.vercel.app"): FederationConfig {
-  const edPrivateKey = process.env.A2AMESH_ED25519_PRIVATE_KEY;
-  const hmacSecret =
-    process.env.A2AMESH_SIGNING_SECRET ?? "a2amesh-vercel-demo-signing-secret-2026";
+  const { secret: hmacSecret, privateKeyPem: edPrivateKey } = getWebSigningConfig();
   const n8nWebhookUrl = process.env.A2AMESH_N8N_WEBHOOK_URL;
 
   return {
@@ -41,6 +49,7 @@ function buildConfig(baseUrl = "https://a2amesh.vercel.app"): FederationConfig {
         name: "Compliance MCP Server",
         description: "Validates EU VAT format, screens vendor sanctions, and audits contract clauses.",
         transport: "in-process",
+        requiredScopes: ["compliance:read"],
       },
     ],
     n8nWorkflows: [
@@ -51,6 +60,7 @@ function buildConfig(baseUrl = "https://a2amesh.vercel.app"): FederationConfig {
           "Screens vendor contracts, pauses in input-required above 10,000 EUR or when VAT ID is missing, and emits a signed compliance certificate.",
         tags: ["vendor", "onboarding", "approval", "contract", "vat", "n8n", "hitl"],
         approvalThresholdEur: 10000,
+        requiredScopes: ["vendor:write"],
         ...(n8nWebhookUrl ? { webhookUrl: n8nWebhookUrl } : {}),
       },
     ],

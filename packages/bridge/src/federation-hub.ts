@@ -42,7 +42,7 @@ import {
   StdioMcpTransport,
 } from "./mcp-adapter.js";
 import { N8nA2ABridge } from "./n8n-adapter.js";
-import type { FederationConfig, RemoteA2APeerConfig, TraceRecord } from "./types.js";
+import type { FederationConfig, RemoteA2APeerConfig, TraceHop, TraceRecord } from "./types.js";
 
 export type StreamEvent =
   | { type: "status"; event: TaskStatusUpdateEvent }
@@ -173,6 +173,22 @@ export class FederationHub {
     }
     skills.push(...this.cachedPeerSkills);
 
+    if (this.mcpBridges.length > 0 && this.n8nBridge.listSkills().length > 0) {
+      const hasComposite = skills.some((s) => s.id === "orchestrator:onboard-and-audit");
+      if (!hasComposite) {
+        skills.push({
+          id: "orchestrator:onboard-and-audit",
+          name: "Composite Vendor Audit & Onboarding Pipeline",
+          description:
+            "Multi-protocol pipeline chaining MCP sanctions screening, MCP contract clause audit, n8n HITL approval gate, and MCP VAT verification.",
+          tags: ["orchestrator", "pipeline", "mcp", "n8n", "vendor", "audit", "vat", "hitl"],
+          inputModes: ["application/json", "text/plain"],
+          outputModes: ["application/json", "text/plain"],
+          requiredScopes: ["compliance:read", "vendor:write"],
+        });
+      }
+    }
+
     if (skills.length === 0) {
       skills.push({
         id: "orchestrator:route",
@@ -294,19 +310,22 @@ export class FederationHub {
     }
   }
 
-  private resolveCallerScopes(authHeader?: string): string[] | undefined {
+  private resolveCallerScopes(authHeader?: string): {
+    scopes?: string[];
+    authError?: string;
+  } {
     if (!authHeader && !this.config.requireCapabilityToken) {
-      return undefined;
+      return {};
     }
     const token = authHeader?.replace(/^Bearer\s+/i, "").trim();
     if (!token) {
-      return [];
+      return { scopes: [], authError: "Missing Bearer capability token" };
     }
     const check = verifyCapabilityToken(token, this.getSigningSecret());
     if (!check.valid || !check.claims) {
-      return [];
+      return { scopes: [], authError: check.reason ?? "Invalid capability token" };
     }
-    return check.claims.scopes;
+    return { scopes: check.claims.scopes };
   }
 
   public async handleJsonRpc(
@@ -540,8 +559,33 @@ export class FederationHub {
     });
 
     const skills = await this.discoverAllSkills();
-    const callerScopes = this.resolveCallerScopes(options?.authorization);
+    const { scopes: callerScopes, authError } = this.resolveCallerScopes(options?.authorization);
     const explicitSkillId = resumeSkillId ?? extractExplicitSkillId(params.message, params.metadata);
+
+    if (authError) {
+      task = TaskStateMachine.transition(task, "failed", {
+        message: {
+          role: "agent",
+          parts: [{ type: "text", text: `Authorization rejected: ${authError}` }],
+        },
+        metadataPatch: { authError },
+      });
+      this.metrics.tasksFailed += 1;
+      await this.store.set(task);
+      emit?.({ type: "status", event: { id: task.id, status: task.status, final: true } });
+      this.recordTrace({
+        traceId: trace.traceId,
+        traceparent: trace.traceparent,
+        taskId: task.id,
+        skillId: explicitSkillId ?? "auth-guard",
+        targetType: "orchestrator",
+        startedAt: new Date(started).toISOString(),
+        durationMs: Date.now() - started,
+        state: task.status.state,
+        summary: { authError, input: extractMessagePreview(params.message) },
+      });
+      return task;
+    }
 
     let selectedSkill: AgentSkill | undefined;
     let routeBreakdown: Record<string, unknown> | undefined;
@@ -561,6 +605,13 @@ export class FederationHub {
           bm25: ranked[0].bm25,
           tagOverlap: ranked[0].tagOverlap,
           scopePenalty: ranked[0].scopePenalty,
+          topCandidates: ranked.slice(0, 4).map((r) => ({
+            skillId: r.skill.id,
+            score: r.score,
+            bm25: r.bm25,
+            tagOverlap: r.tagOverlap,
+            scopePenalty: r.scopePenalty,
+          })),
         };
       }
     }
@@ -598,8 +649,183 @@ export class FederationHub {
 
     // Dispatch to matching adapter
     let targetType: TraceRecord["targetType"] = "orchestrator";
+    const hops: TraceHop[] = Array.isArray(priorPendingData?.__priorHops)
+      ? [...(priorPendingData.__priorHops as TraceHop[])]
+      : [];
 
-    if (selectedSkill.id.startsWith("mcp:")) {
+    if (selectedSkill.id === "orchestrator:onboard-and-audit") {
+      targetType = "orchestrator";
+      const mcpBridge = this.mcpBridges[0];
+      const n8nSkill = this.n8nBridge.listSkills()[0];
+
+      if (!mcpBridge || !n8nSkill) {
+        task = TaskStateMachine.transition(task, "failed", {
+          message: {
+            role: "agent",
+            parts: [{ type: "text", text: "Composite pipeline requires both MCP and n8n bridges." }],
+          },
+        });
+        this.metrics.tasksFailed += 1;
+      } else {
+        const isResuming = Boolean(priorPendingData);
+        const stepOutputs: Record<string, unknown> =
+          (priorPendingData?.__stepOutputs as Record<string, unknown> | undefined) ?? {};
+
+        if (!isResuming) {
+          // Hop 1: MCP Sanctions Check
+          const h1Start = Date.now();
+          const sanctionsRes = await mcpBridge.invokeSkill(
+            `mcp:${mcpBridge.transport.id}:check_vendor_sanctions`,
+            params.message,
+            trace.traceparent
+          );
+          hops.push({
+            target: "mcp",
+            skillId: `mcp:${mcpBridge.transport.id}:check_vendor_sanctions`,
+            durationMs: Math.max(1, Date.now() - h1Start),
+            status: sanctionsRes.isError ? "failed" : "completed",
+          });
+          stepOutputs.sanctions = sanctionsRes.artifact.parts[0];
+          emit?.({ type: "artifact", event: { id: task.id, artifact: sanctionsRes.artifact } });
+          task = TaskStateMachine.appendArtifact(task, sanctionsRes.artifact);
+
+          // Hop 2: MCP Contract Clause Audit
+          const h2Start = Date.now();
+          const clausesRes = await mcpBridge.invokeSkill(
+            `mcp:${mcpBridge.transport.id}:audit_contract_clauses`,
+            params.message,
+            trace.traceparent
+          );
+          hops.push({
+            target: "mcp",
+            skillId: `mcp:${mcpBridge.transport.id}:audit_contract_clauses`,
+            durationMs: Math.max(1, Date.now() - h2Start),
+            status: clausesRes.isError ? "failed" : "completed",
+          });
+          stepOutputs.clauses = clausesRes.artifact.parts[0];
+          emit?.({ type: "artifact", event: { id: task.id, artifact: clausesRes.artifact } });
+          task = TaskStateMachine.appendArtifact(task, clausesRes.artifact);
+        }
+
+        // Hop 3: n8n Vendor Onboarding HITL Gate
+        const h3Start = Date.now();
+        const n8nResult = await this.n8nBridge.execute({
+          skillId: n8nSkill.id,
+          taskId: task.id,
+          sessionId: task.sessionId,
+          message: params.message,
+          priorPendingData,
+          callbackUrl: options?.callbackBaseUrl
+            ? `${options.callbackBaseUrl.replace(/\/$/, "")}/webhooks/n8n/${task.id}`
+            : undefined,
+          traceParent: trace.traceparent,
+        });
+        hops.push({
+          target: "n8n",
+          skillId: n8nSkill.id,
+          durationMs: Math.max(1, Date.now() - h3Start),
+          status: n8nResult.outcome,
+        });
+
+        if (n8nResult.outcome === "input-required") {
+          const pendingWithPipeline = {
+            ...(n8nResult.pendingData ?? {}),
+            __priorHops: hops,
+            __stepOutputs: stepOutputs,
+          };
+          const continuationToken = issueContinuationToken(
+            {
+              taskId: task.id,
+              sessionId: task.sessionId,
+              skillId: selectedSkill.id,
+              pendingData: pendingWithPipeline,
+              statusHistory: task.statusHistory ?? [task.status],
+              history: task.history ?? [],
+            },
+            this.getSigningSecret()
+          );
+
+          task = TaskStateMachine.transition(task, "input-required", {
+            message: {
+              role: "agent",
+              parts: [
+                { type: "text", text: n8nResult.prompt ?? "Additional input required." },
+                {
+                  type: "data",
+                  data: {
+                    requiredFields: n8nResult.requiredFields ?? [],
+                    pendingData: n8nResult.pendingData ?? {},
+                  },
+                },
+              ],
+            },
+            metadataPatch: {
+              activeSkillId: selectedSkill.id,
+              pendingData: pendingWithPipeline,
+              requiredFields: n8nResult.requiredFields ?? [],
+              a2a_resume_token: continuationToken,
+              hops,
+              route: routeBreakdown,
+            },
+          });
+          this.metrics.tasksInputRequired += 1;
+        } else if (n8nResult.outcome === "completed") {
+          // Hop 4: Final MCP VAT Verification after n8n approval
+          const h4Start = Date.now();
+          const vatRes = await mcpBridge.invokeSkill(
+            `mcp:${mcpBridge.transport.id}:validate_vat_format`,
+            params.message,
+            trace.traceparent
+          );
+          hops.push({
+            target: "mcp",
+            skillId: `mcp:${mcpBridge.transport.id}:validate_vat_format`,
+            durationMs: Math.max(1, Date.now() - h4Start),
+            status: vatRes.isError ? "failed" : "completed",
+          });
+
+          const bundleArtifact = {
+            name: "federated-onboarding-audit-bundle",
+            description: "Consolidated multi-protocol Artifact across MCP and n8n bridges",
+            parts: [
+              {
+                type: "data" as const,
+                data: {
+                  pipeline: "orchestrator:onboard-and-audit",
+                  hops,
+                  sanctions: stepOutputs.sanctions ?? null,
+                  contractClauses: stepOutputs.clauses ?? null,
+                  vatVerification: vatRes.artifact.parts[0] ?? null,
+                  onboardingCertificate: n8nResult.artifact?.parts[0] ?? null,
+                },
+              },
+            ],
+            lastChunk: true,
+          };
+          task = TaskStateMachine.appendArtifact(task, bundleArtifact);
+          emit?.({ type: "artifact", event: { id: task.id, artifact: bundleArtifact } });
+          task = TaskStateMachine.transition(task, "completed", {
+            message: {
+              role: "agent",
+              parts: [
+                {
+                  type: "text",
+                  text: `Composite pipeline completed in ${hops.length} hops (${n8nResult.summaryText}).`,
+                },
+              ],
+            },
+            metadataPatch: { activeSkillId: selectedSkill.id, hops, route: routeBreakdown },
+          });
+          this.metrics.tasksCompleted += 1;
+        } else {
+          task = TaskStateMachine.transition(task, "failed", {
+            message: { role: "agent", parts: [{ type: "text", text: n8nResult.summaryText }] },
+            metadataPatch: { activeSkillId: selectedSkill.id, hops, route: routeBreakdown },
+          });
+          this.metrics.tasksFailed += 1;
+        }
+      }
+    } else if (selectedSkill.id.startsWith("mcp:")) {
       targetType = "mcp";
       const bridge = this.mcpBridges.find((b) => selectedSkill!.id.startsWith(`mcp:${b.transport.id}:`));
       if (!bridge) {
@@ -612,19 +838,27 @@ export class FederationHub {
         return task;
       }
 
+      const hStart = Date.now();
       const mcpResult = await bridge.invokeSkill(selectedSkill.id, params.message, trace.traceparent);
+      hops.push({
+        target: "mcp",
+        skillId: selectedSkill.id,
+        durationMs: Math.max(1, Date.now() - hStart),
+        status: mcpResult.isError ? "failed" : "completed",
+      });
       task = TaskStateMachine.appendArtifact(task, mcpResult.artifact);
       emit?.({ type: "artifact", event: { id: task.id, artifact: mcpResult.artifact } });
 
       const nextState = mcpResult.isError ? "failed" : "completed";
       task = TaskStateMachine.transition(task, nextState, {
         message: { role: "agent", parts: [{ type: "text", text: mcpResult.summaryText }] },
-        metadataPatch: { activeSkillId: selectedSkill.id, route: routeBreakdown },
+        metadataPatch: { activeSkillId: selectedSkill.id, hops, route: routeBreakdown },
       });
       if (nextState === "completed") this.metrics.tasksCompleted += 1;
       else this.metrics.tasksFailed += 1;
     } else if (this.n8nBridge.hasSkill(selectedSkill.id)) {
       targetType = "n8n";
+      const hStart = Date.now();
       const n8nResult = await this.n8nBridge.execute({
         skillId: selectedSkill.id,
         taskId: task.id,
@@ -636,14 +870,24 @@ export class FederationHub {
           : undefined,
         traceParent: trace.traceparent,
       });
+      hops.push({
+        target: "n8n",
+        skillId: selectedSkill.id,
+        durationMs: Math.max(1, Date.now() - hStart),
+        status: n8nResult.outcome,
+      });
 
       if (n8nResult.outcome === "input-required") {
+        const pendingWithHops = {
+          ...(n8nResult.pendingData ?? {}),
+          __priorHops: hops,
+        };
         const continuationToken = issueContinuationToken(
           {
             taskId: task.id,
             sessionId: task.sessionId,
             skillId: selectedSkill.id,
-            pendingData: n8nResult.pendingData ?? {},
+            pendingData: pendingWithHops,
             statusHistory: task.statusHistory ?? [task.status],
             history: task.history ?? [],
           },
@@ -666,9 +910,10 @@ export class FederationHub {
           },
           metadataPatch: {
             activeSkillId: selectedSkill.id,
-            pendingData: n8nResult.pendingData ?? {},
+            pendingData: pendingWithHops,
             requiredFields: n8nResult.requiredFields ?? [],
             a2a_resume_token: continuationToken,
+            hops,
             route: routeBreakdown,
           },
         });
@@ -680,20 +925,27 @@ export class FederationHub {
         }
         task = TaskStateMachine.transition(task, "completed", {
           message: { role: "agent", parts: [{ type: "text", text: n8nResult.summaryText }] },
-          metadataPatch: { activeSkillId: selectedSkill.id, route: routeBreakdown },
+          metadataPatch: { activeSkillId: selectedSkill.id, hops, route: routeBreakdown },
         });
         this.metrics.tasksCompleted += 1;
       } else {
         task = TaskStateMachine.transition(task, "failed", {
           message: { role: "agent", parts: [{ type: "text", text: n8nResult.summaryText }] },
-          metadataPatch: { activeSkillId: selectedSkill.id, route: routeBreakdown },
+          metadataPatch: { activeSkillId: selectedSkill.id, hops, route: routeBreakdown },
         });
         this.metrics.tasksFailed += 1;
       }
     } else if (this.peerSkillIndex.has(selectedSkill.id)) {
       targetType = "a2a-peer";
       const peer = this.peerSkillIndex.get(selectedSkill.id)!;
+      const hStart = Date.now();
       const remoteTask = await this.forwardToRemotePeer(peer, params, trace.traceparent);
+      hops.push({
+        target: "a2a-peer",
+        skillId: selectedSkill.id,
+        durationMs: Math.max(1, Date.now() - hStart),
+        status: remoteTask.status.state,
+      });
       for (const art of remoteTask.artifacts ?? []) {
         task = TaskStateMachine.appendArtifact(task, art);
         emit?.({ type: "artifact", event: { id: task.id, artifact: art } });
@@ -705,7 +957,7 @@ export class FederationHub {
           : "completed";
       task = TaskStateMachine.transition(task, nextState, {
         message: remoteTask.status.message,
-        metadataPatch: { activeSkillId: selectedSkill.id, delegatedPeer: peer.id },
+        metadataPatch: { activeSkillId: selectedSkill.id, delegatedPeer: peer.id, hops },
       });
       if (nextState === "completed") this.metrics.tasksCompleted += 1;
       else if (nextState === "input-required") this.metrics.tasksInputRequired += 1;
@@ -726,6 +978,12 @@ export class FederationHub {
         ],
         lastChunk: true,
       };
+      hops.push({
+        target: "orchestrator",
+        skillId: selectedSkill.id,
+        durationMs: Math.max(1, Date.now() - started),
+        status: "completed",
+      });
       task = TaskStateMachine.appendArtifact(task, artifact);
       emit?.({ type: "artifact", event: { id: task.id, artifact } });
       task = TaskStateMachine.transition(task, "completed", {
@@ -733,6 +991,7 @@ export class FederationHub {
           role: "agent",
           parts: [{ type: "text", text: `Orchestrator routed task via '${selectedSkill.id}'.` }],
         },
+        metadataPatch: { activeSkillId: selectedSkill.id, hops, route: routeBreakdown },
       });
       this.metrics.tasksCompleted += 1;
     }
@@ -758,6 +1017,7 @@ export class FederationHub {
       startedAt: new Date(started).toISOString(),
       durationMs: Date.now() - started,
       state: task.status.state,
+      hops,
       summary: {
         skillId: selectedSkill.id,
         state: task.status.state,

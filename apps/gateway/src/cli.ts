@@ -8,7 +8,11 @@ import {
   signAgentCard,
   verifyAgentCardSignature,
 } from "@a2amesh/auth";
-import { FederationHub, type FederationConfig } from "@a2amesh/bridge";
+import {
+  FederationHub,
+  buildFederationConfigTemplate,
+  type FederationConfig,
+} from "@a2amesh/bridge";
 import { runConformanceSuite } from "@a2amesh/conformance";
 import { AgentCardSchema, SkillRouter } from "@a2amesh/protocol";
 import { startGatewayServer } from "./server.js";
@@ -90,7 +94,8 @@ Commands:
   a2amesh sign <agent.json> [--alg ed25519|hmac] [--secret hex] [--key pem-path] [--out path]
   a2amesh verify <agent.json> [--secret hex] [--pubkey pem-path]
   a2amesh route "<query>" [--config path] [--scopes s1,s2]
-  a2amesh token --sub <caller> --scopes <s1,s2> --secret <hex> [--ttl 900]`);
+  a2amesh token --sub <caller> --scopes <s1,s2> --secret <hex> [--ttl 900]
+  a2amesh init [--name "..."] [--mcp-cmd "..."] [--mcp-url url] [--n8n-url url] [--out a2amesh.config.json]`);
 }
 
 async function main(): Promise<void> {
@@ -258,6 +263,24 @@ async function main(): Promise<void> {
         : process.env.A2AMESH_SIGNING_SECRET ?? "a2amesh-dev-ephemeral-secret";
     const ttlSeconds = Number(flags.ttl ?? 900);
     console.log(issueCapabilityToken({ sub, scopes, secret, ttlSeconds }));
+    return;
+  }
+
+  if (command === "init") {
+    const generated = buildFederationConfigTemplate({
+      agentName: typeof flags.name === "string" ? flags.name : undefined,
+      baseUrl: typeof flags.url === "string" ? flags.url : undefined,
+      mcpId: typeof flags["mcp-id"] === "string" ? flags["mcp-id"] : undefined,
+      mcpCommand: typeof flags["mcp-cmd"] === "string" ? flags["mcp-cmd"] : undefined,
+      mcpUrl: typeof flags["mcp-url"] === "string" ? flags["mcp-url"] : undefined,
+      n8nWebhookUrl: typeof flags["n8n-url"] === "string" ? flags["n8n-url"] : undefined,
+      approvalThresholdEur: flags.threshold ? Number(flags.threshold) : undefined,
+    });
+
+    const outFile = typeof flags.out === "string" ? flags.out : "a2amesh.config.json";
+    await writeFile(resolve(outFile), `${JSON.stringify(generated, null, 2)}\n`, "utf8");
+    console.log(`Generated configuration at ${resolve(outFile)}`);
+    console.log(`Run: a2amesh serve --config ${outFile} --port 8090`);
     return;
   }
 

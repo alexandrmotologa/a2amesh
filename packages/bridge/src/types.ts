@@ -84,6 +84,13 @@ export interface FederationConfig {
   extraSkills?: AgentSkill[];
 }
 
+export interface TraceHop {
+  target: "orchestrator" | "mcp" | "n8n" | "a2a-peer";
+  skillId: string;
+  durationMs: number;
+  status: string;
+}
+
 export interface TraceRecord {
   traceId: string;
   traceparent: string;
@@ -93,5 +100,6 @@ export interface TraceRecord {
   startedAt: string;
   durationMs: number;
   state: string;
+  hops?: TraceHop[];
   summary: Record<string, unknown>;
 }
