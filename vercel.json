@@ -1,0 +1,32 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "nextjs",
+  "outputDirectory": "apps/web/.next",
+  "installCommand": "npm install",
+  "buildCommand": "npm run build --workspace=@a2amesh/protocol --workspace=@a2amesh/auth --workspace=@a2amesh/bridge --workspace=@a2amesh/conformance && npm run build --workspace=@a2amesh/web",
+  "rewrites": [
+    {
+      "source": "/a2a",
+      "destination": "/api/a2a"
+    }
+  ],
+  "headers": [
+    {
+      "source": "/.well-known/agent.json",
+      "headers": [
+        { "key": "Access-Control-Allow-Origin", "value": "*" },
+        { "key": "Access-Control-Allow-Methods", "value": "GET, OPTIONS" },
+        { "key": "Access-Control-Allow-Headers", "value": "Content-Type, Authorization" },
+        { "key": "Cache-Control", "value": "public, max-age=60" }
+      ]
+    },
+    {
+      "source": "/api/a2a",
+      "headers": [
+        { "key": "Access-Control-Allow-Origin", "value": "*" },
+        { "key": "Access-Control-Allow-Methods", "value": "POST, OPTIONS" },
+        { "key": "Access-Control-Allow-Headers", "value": "Content-Type, Authorization, X-A2A-Capability-Token, traceparent" }
+      ]
+    }
+  ]
+}

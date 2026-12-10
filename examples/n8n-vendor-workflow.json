@@ -1,0 +1,68 @@
+{
+  "name": "a2amesh Vendor Onboarding HITL Workflow",
+  "nodes": [
+    {
+      "id": "webhook-trigger",
+      "name": "A2A Task Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "a2a-vendor-onboarding",
+        "responseMode": "responseNode"
+      }
+    },
+    {
+      "id": "threshold-check",
+      "name": "Approval Threshold Check",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [480, 300],
+      "parameters": {
+        "conditions": {
+          "number": [
+            {
+              "value1": "={{ $json.body.input.contractValueEur }}",
+              "operation": "largerEqual",
+              "value2": 10000
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "return-hitl-pause",
+      "name": "Return A2A input-required",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [740, 200],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { status: 'input-required', prompt: 'Executive approval and VAT ID required', requiredFields: ['vatId', 'approvalDecision'], pendingData: $json.body.input } }}"
+      }
+    },
+    {
+      "id": "return-completed",
+      "name": "Return A2A completed",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [740, 420],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { status: 'completed', summary: 'Vendor auto-approved under threshold', result: $json.body.input } }}"
+      }
+    }
+  ],
+  "connections": {
+    "A2A Task Webhook": {
+      "main": [[{ "node": "Approval Threshold Check", "type": "main", "index": 0 }]]
+    },
+    "Approval Threshold Check": {
+      "main": [
+        [{ "node": "Return A2A input-required", "type": "main", "index": 0 }],
+        [{ "node": "Return A2A completed", "type": "main", "index": 0 }]
+      ]
+    }
+  }
+}

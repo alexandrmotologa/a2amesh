@@ -1,0 +1,29 @@
+{
+  "name": "a2amesh",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Agent2Agent (A2A) protocol federation gateway, JWS-signed AgentCard registry, conformance suite, and bidirectional MCP and n8n bridge.",
+  "license": "MIT",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build": "npm run build --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "dev:web": "npm --workspace=@a2amesh/web run dev",
+    "serve": "npm --workspace=@a2amesh/gateway run start -- serve",
+    "check": "npm --workspace=@a2amesh/gateway run start -- check"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "tsx": "^4.23.15",
+    "typescript": "^5.8.3",
+    "vitest": "^4.0.0"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}
