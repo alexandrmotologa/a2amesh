@@ -166,7 +166,7 @@ Unlike local-only proxies, `a2amesh` runs **real live HTTP/SSE A2A protocol endp
 ## 7. Directory Structure
 
 ```
-B:\workgit\a2amesh\
+a2amesh/
 ├── packages/
 │   ├── protocol/                    # Full A2A JSON-RPC 2.0, AgentCard & Artifact TypeScript/Zod spec
 │   ├── bridge/                      # A2A <-> MCP stdio/SSE adapter & A2A <-> n8n webhook adapter
